@@ -213,6 +213,43 @@ class DialogueSessionManager:
         self.save_session(session)
         return session
 
+    def request_hive_clarification(
+        self,
+        session_id: str,
+        candidate_hive_ids: list[str] | None = None,
+    ) -> tuple[DialogueState, str]:
+        """
+        Mark the session as waiting for a hive identifier and generate
+        a targeted clarification question.
+
+        Candidate hive IDs are supplied by the caller (typically the
+        domain/repository layer). This method never guesses a hive.
+        """
+        session = self.get_or_create_session(session_id)
+
+        session.awaiting_clarification = True
+        session.missing_slots = ["hive_id"]
+
+        if candidate_hive_ids:
+            candidates = ", ".join(candidate_hive_ids)
+            question = f"Which hive do you mean: {candidates}?"
+        else:
+            question = "Which hive do you mean? Please provide the hive ID."
+
+        session.turn_history.append(
+            TurnRecord(
+                role="assistant",
+                text=question,
+                intent="clarification",
+                slots={},
+            )
+        )
+
+        self.save_session(session)
+
+        return session, question
+
+
     def clear_tool_execution(
         self,
         session_id: str,
@@ -289,6 +326,14 @@ class DialogueSessionManager:
                 continue
 
             session.filled_slots[slot_name] = value
+
+            # If the user supplies information that resolves an active
+            # clarification request, remove that slot from missing_slots.
+            if slot_name in session.missing_slots:
+                session.missing_slots.remove(slot_name)
+
+        if not session.missing_slots:
+            session.awaiting_clarification = False
 
     def _recalculate_active_context(
         self,
