@@ -139,10 +139,25 @@ class DialogueSessionManager:
 
         self._handle_context_switch(session, incoming_slots)
 
+        new_hive_id = incoming_slots.get("hive_id")
+        new_apiary_id = incoming_slots.get("apiary_id")
+
+        if (
+            (new_hive_id is not None and new_hive_id != session.active_hive_id)
+            or (
+                new_apiary_id is not None
+                and new_apiary_id != session.active_apiary_id
+            )
+        ):
+            self.switch_context(
+                session_id,
+                hive_id=new_hive_id,
+                apiary_id=new_apiary_id,
+            )
+            session = self.get_or_create_session(session_id)
+
         if intent is not None:
             session.current_intent = intent
-
-        self._merge_slots(session, incoming_slots)
 
         session.turn_history.append(
             TurnRecord(
@@ -195,6 +210,62 @@ class DialogueSessionManager:
 
         return session
 
+    def switch_context(
+        self,
+        session_id: str,
+        *,
+        hive_id: str | None = None,
+        apiary_id: str | None = None,
+    ) -> DialogueState:
+        """
+        Explicitly switch the active conversational context.
+
+        A context switch clears stale task-specific slots and execution
+        state while preserving the complete conversation history.
+        """
+        if hive_id is None and apiary_id is None:
+            raise ValueError(
+                "At least one of hive_id or apiary_id must be provided."
+            )
+
+        session = self.get_or_create_session(session_id)
+
+        current_hive = session.active_hive_id
+        current_apiary = session.active_apiary_id
+
+        hive_changed = (
+            hive_id is not None
+            and hive_id != current_hive
+        )
+
+        apiary_changed = (
+            apiary_id is not None
+            and apiary_id != current_apiary
+        )
+
+        if not (hive_changed or apiary_changed):
+            return session
+
+        # Preserve turn_history, but discard context that belongs to the
+        # previous hive/apiary.
+        session.filled_slots.clear()
+        session.missing_slots.clear()
+        session.awaiting_clarification = False
+        session.current_intent = None
+        session.last_tool_execution = {}
+
+        session.active_hive_id = hive_id
+        session.active_apiary_id = apiary_id
+
+        if hive_id is not None:
+            session.filled_slots["hive_id"] = hive_id
+
+        if apiary_id is not None:
+            session.filled_slots["apiary_id"] = apiary_id
+
+        self.save_session(session)
+        return session
+    
     def update_required_slots(
         self,
         session_id: str,
@@ -310,12 +381,6 @@ class DialogueSessionManager:
     # Context handling
     # ------------------------------------------------------------------
 
-    def _handle_context_switch(
-        self,
-        session: DialogueState,
-        incoming_slots: dict[str, Any],
-    ) -> None:
-        """
         Detect explicit hive/apiary context changes.
 
         A context switch removes stale task-specific state but preserves
