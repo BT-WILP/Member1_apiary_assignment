@@ -195,6 +195,41 @@ class DialogueSessionManager:
 
         return session
 
+    def update_required_slots(
+        self,
+        session_id: str,
+        required_slots: list[str],
+    ) -> DialogueState:
+        """
+        Determine which required dialogue slots are still missing.
+
+        The method does not invent values. It only compares the required
+        slots with the values already retained in the session.
+        """
+        session = self.get_or_create_session(session_id)
+
+        unknown_slots = [
+            slot for slot in required_slots
+            if slot not in DIALOGUE_SLOT_NAMES
+        ]
+
+        if unknown_slots:
+            raise ValueError(
+                f"Unknown dialogue slots: {', '.join(unknown_slots)}"
+            )
+
+        session.missing_slots = [
+            slot
+            for slot in dict.fromkeys(required_slots)
+            if slot not in session.filled_slots
+            or session.filled_slots[slot] in (None, "")
+        ]
+
+        session.awaiting_clarification = bool(session.missing_slots)
+
+        self.save_session(session)
+        return session
+    
     def set_clarification_state(
         self,
         session_id: str,
