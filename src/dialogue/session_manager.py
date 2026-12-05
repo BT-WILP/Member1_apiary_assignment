@@ -131,33 +131,23 @@ class DialogueSessionManager:
         Add a conversational turn and optionally update dialogue slots.
 
         Slots omitted by the current turn remain available from earlier
-        turns, unless an explicit hive/apiary context switch is detected.
+        turns unless an explicit context switch is detected.
         """
         session = self.get_or_create_session(session_id)
 
         incoming_slots = self._normalise_slots(slots or {})
 
-        self._handle_context_switch(session, incoming_slots)
-
-        new_hive_id = incoming_slots.get("hive_id")
-        new_apiary_id = incoming_slots.get("apiary_id")
-
-        if (
-            (new_hive_id is not None and new_hive_id != session.active_hive_id)
-            or (
-                new_apiary_id is not None
-                and new_apiary_id != session.active_apiary_id
-            )
-        ):
-            self.switch_context(
+        if self._context_change_requested(session, incoming_slots):
+            session = self.switch_context(
                 session_id,
-                hive_id=new_hive_id,
-                apiary_id=new_apiary_id,
+                hive_id=incoming_slots.get("hive_id"),
+                apiary_id=incoming_slots.get("apiary_id"),
             )
-            session = self.get_or_create_session(session_id)
 
         if intent is not None:
             session.current_intent = intent
+
+        self._merge_slots(session, incoming_slots)
 
         session.turn_history.append(
             TurnRecord(
@@ -190,7 +180,12 @@ class DialogueSessionManager:
         session = self.get_or_create_session(session_id)
         incoming_slots = self._normalise_slots(slots)
 
-        self._handle_context_switch(session, incoming_slots)
+        if self._context_change_requested(session, incoming_slots):
+            session = self.switch_context(
+                session_id,
+                hive_id=incoming_slots.get("hive_id"),
+                apiary_id=incoming_slots.get("apiary_id"),
+            )
 
         if intent is not None:
             session.current_intent = intent
@@ -200,10 +195,12 @@ class DialogueSessionManager:
         if required_slots is not None:
             session.missing_slots = [
                 slot
-                for slot in required_slots
+                for slot in dict.fromkeys(required_slots)
                 if slot not in session.filled_slots
                 or session.filled_slots[slot] in (None, "")
             ]
+
+            session.awaiting_clarification = bool(session.missing_slots)
 
         self._recalculate_active_context(session)
         self.save_session(session)
@@ -220,8 +217,12 @@ class DialogueSessionManager:
         """
         Explicitly switch the active conversational context.
 
-        A context switch clears stale task-specific slots and execution
+        A genuine switch clears stale task-specific slots and execution
         state while preserving the complete conversation history.
+
+        If the session has no active hive/apiary yet, this method simply
+        establishes the supplied context without discarding unrelated
+        slots already collected during the conversation.
         """
         if hive_id is None and apiary_id is None:
             raise ValueError(
@@ -234,38 +235,46 @@ class DialogueSessionManager:
         current_apiary = session.active_apiary_id
 
         hive_changed = (
-            hive_id is not None
+            current_hive is not None
+            and hive_id is not None
             and hive_id != current_hive
         )
 
         apiary_changed = (
-            apiary_id is not None
+            current_apiary is not None
+            and apiary_id is not None
             and apiary_id != current_apiary
         )
 
-        if not (hive_changed or apiary_changed):
-            return session
+        # Establishing the first context is not the same as switching
+        # away from an existing context.
+        if hive_changed or apiary_changed:
+            # Preserve turn_history, but discard state belonging to
+            # the previous hive/apiary.
+            session.filled_slots.clear()
+            session.missing_slots.clear()
+            session.awaiting_clarification = False
+            session.current_intent = None
+            session.last_tool_execution = {}
 
-        # Preserve turn_history, but discard context that belongs to the
-        # previous hive/apiary.
-        session.filled_slots.clear()
-        session.missing_slots.clear()
-        session.awaiting_clarification = False
-        session.current_intent = None
-        session.last_tool_execution = {}
+        # When a new apiary is explicitly supplied without a new hive,
+        # the previous hive must not remain active.
+        if apiary_changed and hive_id is None:
+            session.active_hive_id = None
+            session.filled_slots.pop("hive_id", None)
 
-        session.active_hive_id = hive_id
-        session.active_apiary_id = apiary_id
-
+        # If a new hive is explicitly supplied, it becomes the active hive.
         if hive_id is not None:
+            session.active_hive_id = hive_id
             session.filled_slots["hive_id"] = hive_id
 
         if apiary_id is not None:
+            session.active_apiary_id = apiary_id
             session.filled_slots["apiary_id"] = apiary_id
 
         self.save_session(session)
         return session
-    
+
     def update_required_slots(
         self,
         session_id: str,
@@ -280,7 +289,8 @@ class DialogueSessionManager:
         session = self.get_or_create_session(session_id)
 
         unknown_slots = [
-            slot for slot in required_slots
+            slot
+            for slot in required_slots
             if slot not in DIALOGUE_SLOT_NAMES
         ]
 
@@ -300,7 +310,7 @@ class DialogueSessionManager:
 
         self.save_session(session)
         return session
-    
+
     def set_clarification_state(
         self,
         session_id: str,
@@ -328,8 +338,8 @@ class DialogueSessionManager:
         Mark the session as waiting for a hive identifier and generate
         a targeted clarification question.
 
-        Candidate hive IDs are supplied by the caller (typically the
-        domain/repository layer). This method never guesses a hive.
+        Candidate hive IDs are supplied by the caller. This method never
+        guesses a hive.
         """
         session = self.get_or_create_session(session_id)
 
@@ -354,7 +364,6 @@ class DialogueSessionManager:
         self.save_session(session)
 
         return session, question
-
 
     def clear_tool_execution(
         self,
@@ -381,39 +390,31 @@ class DialogueSessionManager:
     # Context handling
     # ------------------------------------------------------------------
 
-        Detect explicit hive/apiary context changes.
-
-        A context switch removes stale task-specific state but preserves
-        the complete turn history. New explicit context is then merged.
+    @staticmethod
+    def _context_change_requested(
+        session: DialogueState,
+        incoming_slots: dict[str, Any],
+    ) -> bool:
+        """
+        Return True only when an existing active hive/apiary is replaced
+        by a different explicitly supplied hive/apiary.
         """
         new_hive_id = incoming_slots.get("hive_id")
         new_apiary_id = incoming_slots.get("apiary_id")
 
         hive_changed = (
-            new_hive_id is not None
-            and session.active_hive_id is not None
+            session.active_hive_id is not None
+            and new_hive_id is not None
             and new_hive_id != session.active_hive_id
         )
 
         apiary_changed = (
-            new_apiary_id is not None
-            and session.active_apiary_id is not None
+            session.active_apiary_id is not None
+            and new_apiary_id is not None
             and new_apiary_id != session.active_apiary_id
         )
 
-        if not (hive_changed or apiary_changed):
-            return
-
-        # Preserve conversational history, but remove stale task state.
-        session.filled_slots.clear()
-        session.missing_slots.clear()
-        session.awaiting_clarification = False
-        session.current_intent = None
-        session.last_tool_execution = {}
-
-        # Do not infer the old apiary or hive after a context switch.
-        session.active_hive_id = None
-        session.active_apiary_id = None
+        return hive_changed or apiary_changed
 
     def _merge_slots(
         self,
@@ -427,8 +428,6 @@ class DialogueSessionManager:
 
             session.filled_slots[slot_name] = value
 
-            # If the user supplies information that resolves an active
-            # clarification request, remove that slot from missing_slots.
             if slot_name in session.missing_slots:
                 session.missing_slots.remove(slot_name)
 
@@ -457,8 +456,8 @@ class DialogueSessionManager:
         """
         Keep only dialogue slots defined by the project requirements.
 
-        Unknown fields are ignored here so that NLU-specific metadata does
-        not accidentally become persistent conversation state.
+        Unknown fields are ignored so NLU-specific metadata does not
+        accidentally become persistent conversation state.
         """
         return {
             key: value
